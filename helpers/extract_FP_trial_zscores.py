@@ -26,6 +26,39 @@ if platform.system() == 'Windows':
 else:
     REGEX_SEP = sep
 
+# Tolerance (s) for matching the outcome-triggering spout offset by value. Well above float64 roundoff,
+# well below real inter-event gaps.
+TRIGGER_OFFSET_MATCH_TOL = 1e-6
+
+# Trial-type buckets where a NaN response latency is an expected, non-anomalous outcome
+# (the animal genuinely produced no response), as opposed to a data-collection glitch on a
+# trial type that normally has one (Hit, False alarm, Miss (shock)). When response-aligned,
+# these get a synthetic alignment point (trial_onset + 1s) instead of an undefined window.
+NO_RESPONSE_TRIAL_TYPES = {'Miss (no shock)', 'Miss', 'Reject'}
+
+# AppetitiveAM catch-trial outcomes (no sound is played; trial onset is where it would have been)
+CATCH_TRIAL_TYPES = {'Reject', 'False alarm'}
+
+# AppetitiveAM outcomes where the animal leaves/stays on the platform without a sound-driven baseline:
+# their baseline comes from the quiet period on the platform just before Platform_offset
+PLATFORM_BASELINE_TRIAL_TYPES = {'Abort', 'Reject', 'False alarm'}
+
+# AppetitiveAM: key-file column holding the absolute timestamp each alignment mode is anchored to.
+# (trial_aligned is the trial onset itself, i.e. Sound_onset, copied into Trial_onset by run_zscore_extraction.)
+APPETITIVE_ALIGN_EVENT_COLS = {
+    'trial_aligned': 'Sound_onset',
+    'response_aligned': 'Platform_offset',
+    'reward_aligned': 'Trough_onset',
+    'pellet_aligned': 'Pellet_onset',
+}
+
+# Alignment modes anchored to an explicit trialInfo.csv event column for every paradigm (not only
+# AppetitiveAM). Pellet_onset is written per trial from *_pelletTimestamps.csv; trials without a
+# pellet (NaN) are skipped by __get_trialID_dff_signal.
+EVENT_ALIGN_COLS = {
+    'pellet_aligned': 'Pellet_onset',
+}
+
 
 def _spout_rate_in_window(event_times, win_start, win_end):
     """Count spout events of `event_times` falling in [win_start, win_end) and convert to Hz."""
@@ -33,7 +66,7 @@ def _spout_rate_in_window(event_times, win_start, win_end):
     return n_events / (win_end - win_start)
 
 
-def __get_trialID_dff_signal(processed_signal, key_times_df,
+def __get_trialID_dff_signal(processed_signal, key_times_df, trial_type,
                              signal_start_for_zscore=-2.,
                              signal_end_for_zscore=4.,
                              baseline_start_for_zscore=0.,
@@ -45,7 +78,10 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
                              use_nonAM_baseline=False,
                              subtract_405=True,
                              ms_latency_values=False,
-                             recording_fs=None):
+                             recording_fs=None,
+                             align_event_col=None,
+                             platform_bouts=None,
+                             use_platform_baseline=False):
     """Slice per-trial dF/F and baseline signal windows out of a continuous recording.
 
     Iterates over every trial row in ``key_times_df``, optionally filters by
@@ -63,6 +99,12 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
         Per-trial event/behavior table for the current trial type (column
         names are lower-cased in place on entry to normalize
         Aversive/Appetitive paradigm naming differences).
+    trial_type : str
+        Name of the trial-type bucket ``key_times_df`` was filtered to by the caller
+        (e.g. ``'Hit'``/``'Miss'``/``'Reject'``/``'False alarm'`` for 1IFC,
+        ``'Hit (all)'``/``'Miss (no shock)'``/etc. for AversiveAM). Used, when
+        response-aligned, to decide whether a NaN response latency is an expected
+        non-response (see ``NO_RESPONSE_TRIAL_TYPES``) rather than a data glitch.
     signal_start_for_zscore : float, optional
         Start of the extraction window, in seconds relative to the
         alignment point. Default -2.0.
@@ -80,7 +122,12 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
     auc_start_for_zscore : float, optional
         Start of the AUC/response window, in seconds relative to the
         alignment point, used here to compute spout event rates over the
-        same window later used for AUC/peak measurement. Default 0.0.
+        same window later used for AUC/peak measurement. When response-aligned,
+        the spout offset that produced ``RespLatency`` (at ``trial_onset +
+        RespLatency``, which coincides with this window's start when this is 0)
+        is excluded from the response-window spout-offset rate by value match
+        (tolerance ``TRIGGER_OFFSET_MATCH_TOL``) so it is not double-counted.
+        Default 0.0.
     auc_end_for_zscore : float, optional
         End of the AUC/response window, in seconds relative to the
         alignment point. Default 1.0.
@@ -105,16 +152,41 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
         signal/baseline snippets to their exact expected length (correcting
         for off-by-a-few-samples variation from downsampling). If ``None``,
         no length truncation is applied.
+    align_event_col : str or None, optional
+        Name of a ``key_times_df`` column (case-insensitive) holding the
+        absolute timestamp to align each trial to (used by AppetitiveAM:
+        ``Platform_offset`` for response-aligned, ``Trough_onset`` for
+        reward-aligned; any paradigm: ``Pellet_onset`` for pellet-aligned). Overrides ``align_to_response`` and the
+        ``RespLatency``-based alignment. Trials where this timestamp is NaN
+        (e.g., no reward was collected) are skipped. If ``None`` (default),
+        alignment is to ``trial_onset`` (+ ``RespLatency`` if
+        ``align_to_response``). Trials whose ``trial_onset`` is NaN (e.g.,
+        AppetitiveAM aborts, which have no ``Sound_onset``) are skipped
+        whenever the baseline needs it (``use_nonAM_baseline``) or the
+        alignment is trial onset.
+    platform_bouts : numpy.ndarray or None, optional
+        (N, 2) array of ``[Platform_onset, Platform_offset]`` times of every
+        platform occupancy bout in the session (AppetitiveAM
+        ``*_platformTimestamps.csv``). Only used if ``use_platform_baseline``.
+    use_platform_baseline : bool, optional
+        If True (AppetitiveAM Abort/Reject trials), the baseline is the window
+        of duration ``baseline_end - baseline_start`` ending at the trial's
+        ``Platform_offset``, taken from the platform bout that ends at that
+        offset. Trials with no such bout, or a bout shorter than the baseline
+        duration, are skipped. Overrides ``use_nonAM_baseline``.
 
     Returns
     -------
     list
         One entry per retained trial:
-        ``[[trial_id, amdepth_dB, trial_onset, trial_offset, resp_latency,
+        ``[[trial_id (``TrialIndex`` if the key file has it, else ``TrialID``), amdepth_dB, trial_onset, trial_offset, resp_latency,
         reminder_flag, baseline_spoutOffset_Hz, response_spoutOffset_Hz,
-        baseline_spoutOnset_Hz, response_spoutOnset_Hz], dff_signal, baseline_signal]``
+        baseline_spoutOnset_Hz, response_spoutOnset_Hz, spoutreturn_latency,
+        trough_latency, pellet_latency],
+        dff_signal, baseline_signal]``
         where ``amdepth_dB`` is the AM depth converted to dB (or ``-40`` as
-        a sentinel for zero/no AM depth), and ``dff_signal``/``baseline_signal``
+        a sentinel for zero/no AM depth; AppetitiveAM ``Depth`` is already in
+        dB and is used as is), and ``dff_signal``/``baseline_signal``
         are 1-D numpy arrays of the extracted trial/baseline windows. The
         spout Hz fields are ``NaN`` when ``SpoutOffset_times``/``SpoutOnset_times``
         columns are absent from ``key_times_df`` (e.g. 1IFC/Passive sessions,
@@ -131,6 +203,9 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
     # column presence rather than assuming the columns are always there.
     has_spout_offset_col = 'spoutoffset_times' in key_times_df.columns
     has_spout_onset_col = 'spoutonset_times' in key_times_df.columns
+    has_spout_return_col = 'spoutreturn_latency' in key_times_df.columns
+    has_trough_onset_col = 'trough_onset' in key_times_df.columns
+    has_pellet_onset_col = 'pellet_onset' in key_times_df.columns
 
     for _, cur_trial in key_times_df.iterrows():
         # Use response time to get at the reward delivery
@@ -143,19 +218,39 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
             if cur_trial[cur_trial.keys().str.contains('resplatency')].iloc[0] < response_latency_filter:
                 continue
 
-        if align_to_response:
+        trial_onset = cur_trial['trial_onset']
+
+        if align_event_col is not None:
+            # Explicit event timestamp; response_time is its offset from trial onset
+            align_time = cur_trial[align_event_col.lower()]
+            if np.isnan(align_time):
+                continue
+            if use_nonAM_baseline and not use_platform_baseline and np.isnan(trial_onset):
+                continue
+            response_time = align_time - trial_onset
+            cur_resptime = response_time
+        elif align_to_response:
             response_time = cur_trial[cur_trial.keys().str.contains('resplatency')].iloc[0]
+            # Real RespLatency (NaN if none), kept before the Miss (no shock) placeholder below, which is
+            # not a real spout offset
+            cur_resptime = response_time
 
             # Treat Miss (no shock) as special cases here.
             # For interesting comparison with response trials, align with the end of the AM if there is no latency value
             #   (i.e., potential Miss (attempt))
-            if (np.isnan(response_time)) & (cur_trial['trialtype'] == 'Miss (no shock)'):
+            if np.isnan(response_time) and trial_type in NO_RESPONSE_TRIAL_TYPES:
                 response_time = 1
         else:
             response_time = 0
+            cur_resptime = np.nan  # Trial-aligned: no response window, so nothing to exclude
 
-        _signal_start = (cur_trial['trial_onset'] + signal_start_for_zscore + response_time)
-        _signal_end = (cur_trial['trial_onset'] + signal_end_for_zscore + response_time)
+        if align_event_col is None:
+            if np.isnan(trial_onset):
+                continue
+            align_time = trial_onset + response_time
+
+        _signal_start = (align_time + signal_start_for_zscore)
+        _signal_end = (align_time + signal_end_for_zscore)
         signal_around_trial = processed_signal[
             (processed_signal['Time'] >= _signal_start) &
             (processed_signal['Time'] < _signal_end)]
@@ -167,14 +262,30 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
             sig_column = 'Ch465_mV'
 
         # z-score it
-        if use_nonAM_baseline:
+        if use_platform_baseline:
+            # Quiet period on the platform just before the animal leaves it
+            baseline_dur = baseline_end_for_zscore - baseline_start_for_zscore
+            platform_offset = cur_trial['platform_offset']
+            if platform_bouts is None or np.isnan(platform_offset):
+                continue
+            # The bout that ends at this trial's Platform_offset (csv timestamps are rounded to 6 decimals)
+            bout_idx = np.flatnonzero(np.isclose(platform_bouts[:, 1], platform_offset, atol=1e-4, rtol=0))
+            if len(bout_idx) == 0:
+                continue
+            bout_onset = platform_bouts[bout_idx[0], 0]
+            # Small tolerance so a bout equal to the baseline duration isn't lost to rounding
+            if (platform_offset - bout_onset) < baseline_dur - 1e-4:
+                continue
+            _baseline_start = platform_offset - baseline_dur
+            _baseline_end = platform_offset
+        elif use_nonAM_baseline:
             # Use baseline before sound onset (even when aligned by response time)
-            _baseline_start = (cur_trial['trial_onset'] + baseline_start_for_zscore)
-            _baseline_end = (cur_trial['trial_onset'] + baseline_end_for_zscore)
+            _baseline_start = (trial_onset + baseline_start_for_zscore)
+            _baseline_end = (trial_onset + baseline_end_for_zscore)
         else:
             # Use baseline just before response
-            _baseline_start = (cur_trial['trial_onset'] + baseline_start_for_zscore + response_time)
-            _baseline_end = (cur_trial['trial_onset'] + baseline_end_for_zscore + response_time)
+            _baseline_start = (align_time + baseline_start_for_zscore)
+            _baseline_end = (align_time + baseline_end_for_zscore)
 
         baseline_signal = processed_signal[
             (processed_signal['Time'] >= _baseline_start) &
@@ -183,8 +294,8 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
 
         # AUC/response window, same alignment point as the signal window, used below to
         # compute spout event rates over the same window later used for AUC/peak measurement
-        _auc_start = (cur_trial['trial_onset'] + auc_start_for_zscore + response_time)
-        _auc_end = (cur_trial['trial_onset'] + auc_end_for_zscore + response_time)
+        _auc_start = (align_time + auc_start_for_zscore)
+        _auc_end = (align_time + auc_end_for_zscore)
 
         # Parse this trial's SpoutOffset_times/SpoutOnset_times (semicolon-joined strings written
         # by helpers.recalculate_ePsych_responseLatency) into arrays. An empty window comes back
@@ -196,7 +307,19 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
             else:
                 cur_spout_offsets = np.array([])
             baseline_spoutOffset_Hz = _spout_rate_in_window(cur_spout_offsets, _baseline_start, _baseline_end)
-            response_spoutOffset_Hz = _spout_rate_in_window(cur_spout_offsets, _auc_start, _auc_end)
+
+            # Exclude the spout offset that produced RespLatency itself (Hit/FA/CR trials): it sits at
+            # cur_trial_onset + cur_resptime, which coincides with this window's start when
+            # auc_start_for_zscore is 0, so it would otherwise be re-counted as a "new" response event.
+            # Matched by value/tolerance rather than by re-deriving the window boundary, since the
+            # boundary is itself computed via a different chain of floating-point ops and isn't
+            # guaranteed to land bit-identical to the source timestamp.
+            # Only applies to response-aligned windows (cur_resptime is NaN otherwise, so nothing matches).
+            trigger_offset_abs = trial_onset + cur_resptime
+            cur_spout_offsets_excl_trigger = cur_spout_offsets[
+                ~np.isclose(cur_spout_offsets, trigger_offset_abs, atol=TRIGGER_OFFSET_MATCH_TOL, rtol=0)]
+
+            response_spoutOffset_Hz = _spout_rate_in_window(cur_spout_offsets_excl_trigger, _auc_start, _auc_end)
         else:
             baseline_spoutOffset_Hz = np.nan
             response_spoutOffset_Hz = np.nan
@@ -238,23 +361,57 @@ def __get_trialID_dff_signal(processed_signal, key_times_df,
 
         # Trial parameters will be under index 0, signal will always be index 1
         # Convert amdepth to dB and round
-        cur_amdepth = cur_trial[cur_trial.keys().str.contains('amdepth')].iloc[0]
-        if cur_amdepth > 0:
-            cur_amdepth = np.round(20 * np.log10(cur_amdepth), 1)
+        depth_keys = cur_trial.keys().str.contains('amdepth')
+        if depth_keys.any():
+            cur_amdepth = cur_trial[depth_keys].iloc[0]
+            if cur_amdepth > 0:
+                cur_amdepth = np.round(20 * np.log10(cur_amdepth), 1)
+            else:
+                # 0% AM depth (no modulation) has no real dB value (log10(0) is undefined);
+                # -40 dB is used as an arbitrary sentinel low enough to sort/plot before real depths
+                cur_amdepth = -40
         else:
-            # 0% AM depth (no modulation) has no real dB value (log10(0) is undefined);
-            # -40 dB is used as an arbitrary sentinel low enough to sort/plot before real depths
-            cur_amdepth = -40
-        ret_list.append([[cur_trial['trialid'],
+            # AppetitiveAM key files call this column 'Depth' rather than 'AMdepth',
+            # and it is already in dB re 100% AM (0 = fully modulated)
+            cur_amdepth = np.round(cur_trial['depth'], 1)
+        # NaN if the column is absent (older/passive sessions) or the animal did not return to the spout
+        if has_spout_return_col:
+            cur_spoutreturn_latency = cur_trial['spoutreturn_latency']
+        else:
+            cur_spoutreturn_latency = np.nan
+
+        # Time from sound onset to trough (reward port) onset, in seconds. NaN if the column is absent
+        # (non-AppetitiveAM), no reward was collected (NaN Trough_onset), or trial_onset is NaN (aborts)
+        if has_trough_onset_col:
+            cur_troughlatency = cur_trial['trough_onset'] - trial_onset
+        else:
+            cur_troughlatency = np.nan
+
+        # Time from trial onset to pellet delivery, in seconds. For catch trials (Reject/False alarm) trial_onset
+        # is the would-be sound onset. NaN if the column is absent (older key files), no pellet was delivered,
+        # or trial_onset is NaN (aborts)
+        if has_pellet_onset_col:
+            cur_pelletlatency = cur_trial['pellet_onset'] - trial_onset
+        else:
+            cur_pelletlatency = np.nan
+
+        # AppetitiveAM key files: 'TrialID' is not informative; 'TrialIndex' identifies the trial.
+        # Fall back to 'trialid' for other paradigms / older key files lacking 'TrialIndex'.
+        cur_trial_id = cur_trial['trialindex'] if 'trialindex' in cur_trial.index else cur_trial['trialid']
+
+        ret_list.append([[cur_trial_id,
                           cur_amdepth,
-                          cur_trial['trial_onset'],
+                          trial_onset,
                           cur_trial['trial_offset'],
                           cur_trial[cur_trial.keys().str.contains('resplatency')].iloc[0],
                           cur_trial[cur_trial.keys().str.contains('reminder')].iloc[0],
                           baseline_spoutOffset_Hz,
                           response_spoutOffset_Hz,
                           baseline_spoutOnset_Hz,
-                          response_spoutOnset_Hz],
+                          response_spoutOnset_Hz,
+                          cur_spoutreturn_latency,
+                          cur_troughlatency,
+                          cur_pelletlatency],
                          dff_signal, baseline_signal])
     return ret_list
 
@@ -397,8 +554,11 @@ def run_zscore_extraction(input_list):
     # Specific to 1IFC
     reject_color = '#2B4570'
 
-    # Trial-aligned: aligned to trial onset
+    # Trial-aligned: aligned to trial onset (Sound_onset for AppetitiveAM)
     # Response-aligned: aligned to spout offset triggering outcome (aversive) OR reward trigger (1IFC)
+    #   OR Platform_offset (AppetitiveAM)
+    # Reward-aligned (AppetitiveAM only): aligned to Trough_onset
+    # Pellet-aligned (any paradigm whose trialInfo has Pellet_onset): aligned to Pellet_onset
     t_or_r_align = settings_dict['TRIAL_OR_RESPONSE_ALIGNED']
 
     if t_or_r_align == 'trial_aligned':
@@ -415,7 +575,8 @@ def run_zscore_extraction(input_list):
         raise UserWarning('No key files were found. Please check your paths.')
 
     for recording_path in session_date_paths:
-        subj_date, info_key_times, _, trial_types, cur_sessionData = preprocess_files(recording_path, settings_dict)
+        subj_date, info_key_times, platform_key_times, trial_types, cur_sessionData = \
+            preprocess_files(recording_path, settings_dict)
 
         if info_key_times is None:  # If preprocessing can't find files, skip
             print((recording_path + ': No info file was found\n'), end='', flush=True)
@@ -430,6 +591,8 @@ def run_zscore_extraction(input_list):
         elif ('aversive' in recording_path.lower() or 'passive' in recording_path.lower()
               or 'aversiveam' in settings_dict['EXPERIMENT_TYPE'].lower()):
             paradigm_type = 'AversiveAM'
+        elif 'appetitive' in recording_path.lower() or 'appetitive' in settings_dict['EXPERIMENT_TYPE'].lower():
+            paradigm_type = 'AppetitiveAM'
         else:
             print('Behavioral experiment type not recognized... ', end='', flush=True)
             continue
@@ -447,8 +610,8 @@ def run_zscore_extraction(input_list):
         else:
             recording_fs = settings_dict['SAMPLING_RATE']
 
-        if downsample_fs is not None:
-            downsample_q = int(recording_fs // downsample_fs)
+        downsample_q = int(recording_fs // downsample_fs) if downsample_fs is not None else 1
+        if downsample_q > 1:
             downsampled_data = {}
             for col in processed_signal.columns:
                 if col == 'Time':
@@ -460,9 +623,20 @@ def run_zscore_extraction(input_list):
 
             processed_signal = pd.DataFrame(downsampled_data)
             recording_fs = downsample_fs
+        elif downsample_fs is not None:
+            # Some sessions are acquired (or exported) at or barely above DOWNSAMPLE_RATE.
+            # Decimating those is impossible (q would be 0 or 1), so keep the signal as is.
+            print(('Sampling rate of ' + recording_path + ' (' + str(np.round(recording_fs, 2))
+                   + ' Hz) is at or below DOWNSAMPLE_RATE (' + str(downsample_fs)
+                   + ' Hz). Skipping downsampling for this session.\n'), end='', flush=True)
+
+        platform_bouts = None
+        if paradigm_type == 'AppetitiveAM' and platform_key_times is not None:
+            platform_bouts = platform_key_times[['Platform_onset', 'Platform_offset']].values.astype(float)
 
         for trial_type in trial_types:
             cur_trial_align_to_response = align_to_response  # Will be changed temporarily for passive sessions
+            cur_align_event_col = None  # Only set for AppetitiveAM response/reward alignment
             if paradigm_type == '1IFC':
                 if trial_type == 'Hit':
                     cur_key_times = info_key_times[(info_key_times['Hit'] == 1)]
@@ -516,11 +690,74 @@ def run_zscore_extraction(input_list):
                     # Sometimes responses can be recorded in passive sessions if the spout override is interrupted during a trial
                     # Ensure trial onset is used always by turning this flag off
                     cur_trial_align_to_response = False
+            elif paradigm_type == 'AppetitiveAM':
+                # Reminder trials are intentionally kept here (not filtered out) so they fall
+                # into whichever bucket their own Hit/Miss/FA values put them in; a
+                # 'Reminder' flag is carried through per-trial in __get_trialID_dff_signal so
+                # they can still be identified/filtered downstream.
+                if trial_type == 'Hit':
+                    cur_key_times = info_key_times[info_key_times['Hit'] == 1]
+
+                elif trial_type == 'Abort':
+                    # Abort_AM (aborted after the sound started) is its own type; older key files lack the column
+                    cur_key_times = info_key_times[info_key_times['Abort'] == 1]
+                    if 'Abort_AM' in cur_key_times.columns:
+                        cur_key_times = cur_key_times[cur_key_times['Abort_AM'] != 1]
+
+                elif trial_type == 'Abort_AM':
+                    if 'Abort_AM' in info_key_times.columns:
+                        cur_key_times = info_key_times[info_key_times['Abort_AM'] == 1]
+                    else:
+                        cur_key_times = info_key_times.iloc[0:0]
+
+                elif trial_type == 'Miss':
+                    cur_key_times = info_key_times[info_key_times['Miss'] == 1]
+
+                elif trial_type == 'Reject':
+                    cur_key_times = info_key_times[info_key_times['CR'] == 1]
+
+                elif trial_type == 'False alarm':
+                    cur_key_times = info_key_times[info_key_times['FA'] == 1]
+
+                else:  # Passive
+                    cur_key_times = info_key_times[(info_key_times['TrialType'] == 0)]
+                    response_latency_filter = 0
+                    # Sometimes responses can be recorded in passive sessions if the spout override is interrupted during a trial
+                    # Ensure trial onset is used always by turning this flag off
+                    cur_trial_align_to_response = False
+
+                # AppetitiveAM key files have no Trial_onset/Trial_offset; the trial starts with the sound.
+                # Work on a copy so the shared info_key_times is not modified.
+                cur_key_times = cur_key_times.copy()
+                cur_key_times['Trial_onset'] = cur_key_times['Sound_onset']
+                cur_key_times['Trial_offset'] = cur_key_times['Sound_offset']
+                if trial_type in CATCH_TRIAL_TYPES:
+                    # Correct rejects and false alarms are catch trials: the sound "would have" played but doesn't,
+                    # so Sound_onset is NaN. Use the time it would have appeared: Trial_start in newer key files,
+                    # platform entry + stimulus delay (ms) in older ones.
+                    if 'Trial_start' in cur_key_times.columns:
+                        would_be_onset = cur_key_times['Trial_start']
+                    else:
+                        would_be_onset = cur_key_times['Platform_onset'] + cur_key_times['StimDelay'] / 1000
+                    cur_key_times['Trial_onset'] = cur_key_times['Sound_onset'].fillna(would_be_onset)
+                    cur_key_times['Trial_offset'] = cur_key_times['Sound_offset'].fillna(
+                        cur_key_times['Trial_onset'] + cur_key_times['StimDur'] / 1000)
+                if cur_trial_align_to_response:
+                    cur_align_event_col = APPETITIVE_ALIGN_EVENT_COLS[t_or_r_align]
             else:
                 print('Experiment type not recognized. Exiting.', flush=True)
                 return
 
-            cur_signals = __get_trialID_dff_signal(processed_signal, cur_key_times,
+            # Event-column alignments (e.g. pellet_aligned) apply to any paradigm with that trialInfo column
+            if cur_trial_align_to_response and t_or_r_align in EVENT_ALIGN_COLS:
+                cur_align_event_col = EVENT_ALIGN_COLS[t_or_r_align]
+
+            if cur_align_event_col is not None and cur_align_event_col not in cur_key_times.columns:
+                print((recording_path + ': ' + cur_align_event_col + ' column not found in trialInfo; skipping '
+                       + t_or_r_align + ' for ' + trial_type + '\n'), end='', flush=True)
+                cur_key_times = cur_key_times.iloc[0:0]
+
+            cur_signals = __get_trialID_dff_signal(processed_signal, cur_key_times, trial_type,
                                                    signal_start_for_zscore=signal_start_end[0],
                                                    signal_end_for_zscore=signal_start_end[1],
                                                    baseline_start_for_zscore=baseline_start_end[0],
@@ -532,7 +769,11 @@ def run_zscore_extraction(input_list):
                                                    use_nonAM_baseline=use_nonAM_baseline,
                                                    subtract_405=subtract_405,
                                                    ms_latency_values=ms_latency_values,
-                                                   recording_fs=recording_fs)
+                                                   recording_fs=recording_fs,
+                                                   align_event_col=cur_align_event_col,
+                                                   platform_bouts=platform_bouts,
+                                                   use_platform_baseline=(paradigm_type == 'AppetitiveAM' and
+                                                                          trial_type in PLATFORM_BASELINE_TRIAL_TYPES))
 
             trial_type_dict.update({trial_type: {'info': [x[0] for x in cur_signals],
                                                  'dff_signal': [x[1] for x in cur_signals],
@@ -593,7 +834,8 @@ def run_zscore_extraction(input_list):
                                      signal_start_end[0], signal_start_end[1],
                                      ams_to_analyze, _precision_decimals,
                                      all_hit_color, hitShock_color, hitNoShock_color, miss_color, missShock_color,
-                                     missNoShock_color, fa_color, reject_color, passivePre_color, passivePost_color)
+                                     missNoShock_color, fa_color, reject_color, passivePre_color, passivePost_color,
+                                     alignment=t_or_r_align)
         toc(t0)
 
     # Plot responses split by AM depth
@@ -603,7 +845,7 @@ def run_zscore_extraction(input_list):
         plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date,
                                        output_plots_path, target_onset_offset[0], target_onset_offset[1],
                                        paradigm_type, response_latency_filter, signal_start_end[0], signal_start_end[1],
-                                       ams_to_analyze, _precision_decimals)
+                                       ams_to_analyze, _precision_decimals, alignment=t_or_r_align)
         toc(t0)
 
     if settings_dict['PIPELINE_SWITCHBOARD']['extract_trial_zscores']:
@@ -794,7 +1036,9 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
 
             dff_signal = signal_around_trial[sig_column].values
 
-            if downsample_fs is not None:
+            # Only decimate when the recording is at least twice the target rate; sessions acquired
+            # at or near DOWNSAMPLE_RATE would otherwise give a decimation factor of 0 or 1
+            if downsample_fs is not None and int(sampling_frequency // downsample_fs) > 1:
                 downsample_q = int(sampling_frequency // downsample_fs)
                 try:
                     dff_signal = decimate(dff_signal, downsample_q)

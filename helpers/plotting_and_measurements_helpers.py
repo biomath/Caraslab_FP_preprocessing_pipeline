@@ -18,13 +18,31 @@ from helpers.format_axes import format_ax
 from helpers.write_json import write_json
 
 
+def _alignment_names(align_to_response, alignment=None):
+    """Return ``(file_tag, x_label)`` for an alignment mode.
+
+    ``alignment`` is one of ``'trial_aligned'``, ``'response_aligned'``, ``'reward_aligned'`` or
+    ``'pellet_aligned'``; if ``None`` it is inferred from the ``align_to_response`` bool (trial vs. response).
+    """
+    if alignment is None:
+        alignment = 'response_aligned' if align_to_response else 'trial_aligned'
+    if alignment == 'reward_aligned':
+        return 'rewardAligned', "Time from reward (s)"
+    if alignment == 'pellet_aligned':
+        return 'pelletAligned', "Time from pellet (s)"
+    if alignment == 'response_aligned':
+        return 'responseAligned', "Time from response (s)"
+    return 'trialAligned', "Time from trial onset (s)"
+
+
 def plot_FP_trial_zscore_summary(trial_type_dict, align_to_response, subj_date,
                                  output_plots_path, target_sound_onset, target_sound_offset,
                                  paradigm_type, response_latency_filter,
                                  signal_start, signal_end,
                                  ams_to_analyze, _precision_decimals,
                                  all_hit_color, hitShock_color, hitNoShock_color, miss_color, missShock_color,
-                                 missNoShock_color, fa_color, reject_color, passivePre_color, passivePost_color):
+                                 missNoShock_color, fa_color, reject_color, passivePre_color, passivePost_color,
+                                 alignment=None):
     """Plot a single-panel summary of mean z-scored signal (± SEM) per trial type and export the underlying curves.
 
     Produces one PDF (one overlaid line per trial type present in
@@ -71,12 +89,8 @@ def plot_FP_trial_zscore_summary(trial_type_dict, align_to_response, subj_date,
     None
         Side effects only: writes a PDF and a CSV to ``output_plots_path``.
     """
-    if align_to_response:
-        file_name = subj_date + '_responseAligned_trialSummary'
-        x_label = "Time from response (s)"
-    else:
-        file_name = subj_date + '_trialAligned_trialSummary'
-        x_label = "Time from trial onset (s)"
+    file_tag, x_label = _alignment_names(align_to_response, alignment)
+    file_name = subj_date + '_' + file_tag + '_trialSummary'
     sig_mean_dict = dict()
     with PdfPages(sep.join([output_plots_path, file_name + '.pdf'])) as pdf:
         # fig, ax = plt.subplots(1, 1)
@@ -195,7 +209,7 @@ def plot_FP_trial_zscore_summary(trial_type_dict, align_to_response, subj_date,
 def plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date,
                                    output_plots_path, target_sound_onset, target_sound_offset,
                                    paradigm_type, response_latency_filter, signal_start, signal_end,
-                                   ams_to_analyze, _precision_decimals):
+                                   ams_to_analyze, _precision_decimals, alignment=None):
     """Plot mean z-scored signal (± SEM) split by AM depth, one PDF page per trial-type group.
 
     Groups trial types per ``paradigm_type`` (e.g. combining
@@ -234,12 +248,8 @@ def plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date
         Side effects only: writes a multi-page PDF and a CSV to
         ``output_plots_path``.
     """
-    if align_to_response:
-        file_name = subj_date + '_responseAligned_byAMdepth'
-        x_label = "Time from response (s)"
-    else:
-        file_name = subj_date + '_trialAligned_byAMdepth'
-        x_label = "Time from trial onset (s)"
+    file_tag, x_label = _alignment_names(align_to_response, alignment)
+    file_name = subj_date + '_' + file_tag + '_byAMdepth'
 
     sig_mean_dict = dict()
     # Gather all AMs presented for use in the plotting
@@ -259,6 +269,8 @@ def plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date
                             'False alarm', 'Passive-Pre', 'Passive-Post', 'Passive']
         elif paradigm_type == '1IFC':
             trial_groups = ['Hit', 'Reject', 'Miss', 'False alarm', 'Passive']
+        elif paradigm_type == 'AppetitiveAM':
+            trial_groups = ['Hit', 'Reject', 'Miss', 'False alarm', 'Abort', 'Abort_AM']
         else:
             print('Experiment type not recognized. Skipping plotting', flush=True)
             return
@@ -278,7 +290,9 @@ def plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date
                     ax.axvspan(response_latency_filter, signal_end,
                                ymin=0.025, ymax=0.05, facecolor='g', alpha=0.25)
 
-            cur_trialTypes = list(ttype for ttype in trial_type_dict.keys() if ttype in tgroup)
+            # Exact match: a substring test would put 'Abort' into the 'Abort_AM' group
+            tgroup_types = (tgroup,) if isinstance(tgroup, str) else tgroup
+            cur_trialTypes = list(ttype for ttype in trial_type_dict.keys() if ttype in tgroup_types)
             legend_handles = list()
             for trial_type in cur_trialTypes:
                 if trial_type not in trial_type_dict.keys():
@@ -559,14 +573,14 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
         ``'dff_signal'`` per trial type. Each entry's ``'info'`` tuple is
         expected to carry, past the first 5 elements, ``[reminder_flag,
         baseline_spoutOffset_Hz, response_spoutOffset_Hz,
-        baseline_spoutOnset_Hz, response_spoutOnset_Hz]`` as produced by
+        baseline_spoutOnset_Hz, response_spoutOnset_Hz, spoutreturn_latency, trough_latency, pellet_latency]`` as produced by
         :func:`helpers.extract_FP_trial_zscores.__get_trialID_dff_signal`.
     cur_sessionData : dict
         Session JSON structure (as produced by
         :func:`helpers.preprocess_files.preprocess_files`) to update in place.
     analysis_id : str
         Key identifying this analysis run within ``cur_sessionData['AnalysisID']``.
-    t_or_r_align : {'trial_aligned', 'response_aligned'}
+    t_or_r_align : {'trial_aligned', 'response_aligned', 'reward_aligned', 'pellet_aligned'}
         Alignment mode; also used to choose the output CSV filename suffix.
     subj_date : str
         See :func:`plot_FP_trial_zscore_summary`.
@@ -604,10 +618,8 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
     "phantom" zero-signal trial is still measured and included in the
     output alongside genuine trials.
     """
-    if t_or_r_align == 'response_aligned':
-        file_name = subj_date + '_responseAligned_trialByTrial'
-    else:
-        file_name = subj_date + '_trialAligned_trialByTrial'
+    file_tag, _ = _alignment_names(t_or_r_align != 'trial_aligned', t_or_r_align)
+    file_name = subj_date + '_' + file_tag + '_trialByTrial'
 
     output_dict = dict()
     for trial_type in trial_type_dict.keys():
@@ -689,6 +701,15 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
             cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type'][trial_type][
                 'Response_spoutOnset_Hz'] = \
                 [np.round(x[9], _precision_decimals) for x in trial_info]
+            cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type'][trial_type][
+                'SpoutReturn_latency'] = \
+                [np.round(x[10], _precision_decimals) for x in trial_info]
+            cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type'][trial_type][
+                'TroughLatency'] = \
+                [np.round(x[11], _precision_decimals) for x in trial_info]
+            cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type'][trial_type][
+                'PelletLatency'] = \
+                [np.round(x[12], _precision_decimals) for x in trial_info]
 
             # Signal measurements
             cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type'][trial_type][
@@ -735,6 +756,9 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                         ['Trial_Onset'] +
                         ['Trial_Offset'] +
                         ['RespLatency'] +
+                        ['SpoutReturn_latency'] +
+                        ['TroughLatency'] +
+                        ['PelletLatency'] +
                         ['Reminder'] +
                         ['Baseline_SpoutOffset_Hz'] +
                         ['Response_SpoutOffset_Hz'] +
@@ -761,6 +785,9 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                 response_spoutOffset_hz = np.round(output_dict[trial_type][0][trial_idx][7], _precision_decimals)
                 baseline_spoutOnset_hz = np.round(output_dict[trial_type][0][trial_idx][8], _precision_decimals)
                 response_spoutOnset_hz = np.round(output_dict[trial_type][0][trial_idx][9], _precision_decimals)
+                spoutreturn_latency = np.round(output_dict[trial_type][0][trial_idx][10], _precision_decimals)
+                trough_latency = np.round(output_dict[trial_type][0][trial_idx][11], _precision_decimals)
+                pellet_latency = np.round(output_dict[trial_type][0][trial_idx][12], _precision_decimals)
 
                 response_auc_dff = np.round(output_dict[trial_type][1][trial_idx], _precision_decimals)
                 response_peak_dff = np.round(output_dict[trial_type][2][trial_idx], _precision_decimals)
@@ -776,6 +803,9 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                                 [trial_onset] +
                                 [trial_offset] +
                                 [resp_latency] +
+                                [spoutreturn_latency] +
+                                [trough_latency] +
+                                [pellet_latency] +
                                 [reminder] +
                                 [baseline_spoutOffset_hz] +
                                 [response_spoutOffset_hz] +
@@ -1036,6 +1066,9 @@ def output_json_to_flmm_format(data_dict, output_path, analysis_id: list):
     trialID_list = list()
     trialOnset_list = list()
     respLatency_list = list()
+    spoutReturnLatency_list = list()
+    troughLatency_list = list()
+    pelletLatency_list = list()
     reminder_list = list()
     baseline_spoutOffset_hz_list = list()
     response_spoutOffset_hz_list = list()
@@ -1062,6 +1095,12 @@ def output_json_to_flmm_format(data_dict, output_path, analysis_id: list):
                     trialID_list.extend(cur_trialType_data['TrialID'])
                     trialOnset_list.extend(cur_trialType_data['Trial_onset'])
                     respLatency_list.extend(cur_trialType_data['RespLatency'])
+                    # Older sessionData JSONs predate SpoutReturn_latency
+                    spoutReturnLatency_list.extend(cur_trialType_data.get('SpoutReturn_latency', [np.nan] * n_trials))
+                    # Older sessionData JSONs predate TroughLatency
+                    troughLatency_list.extend(cur_trialType_data.get('TroughLatency', [np.nan] * n_trials))
+                    # Older sessionData JSONs predate PelletLatency
+                    pelletLatency_list.extend(cur_trialType_data.get('PelletLatency', [np.nan] * n_trials))
                     reminder_list.extend(cur_trialType_data['Reminder'])
                     baseline_spoutOffset_hz_list.extend(cur_trialType_data['Baseline_spoutOffset_Hz'])
                     response_spoutOffset_hz_list.extend(cur_trialType_data['Response_spoutOffset_Hz'])
@@ -1104,7 +1143,7 @@ def output_json_to_flmm_format(data_dict, output_path, analysis_id: list):
     with open(sep.join([output_path, file_name + '.csv']), 'w', newline='') as file:
         writer = csv.writer(file, delimiter=',')
         csv_header = ['Recording', 'AnalysisID', 'Alignment', 'Trial_type',
-                      'AMDepth', 'TrialID', 'Trial_onset', 'RespLatency', 'Reminder',
+                      'AMDepth', 'TrialID', 'Trial_onset', 'RespLatency', 'SpoutReturn_latency', 'TroughLatency', 'PelletLatency', 'Reminder',
                       'Baseline_spoutOffset_Hz', 'Response_spoutOffset_Hz',
                       'Baseline_spoutOnset_Hz', 'Response_spoutOnset_Hz']
         csv_header.extend([photometry_columns_prefix + str(dummy_idx + 1) for dummy_idx in range(sig_matrix.shape[1])])
@@ -1114,7 +1153,7 @@ def output_json_to_flmm_format(data_dict, output_path, analysis_id: list):
         for trial_idx in range(len(recording_list)):
             csv_row = [recording_list[trial_idx], analysisID_list[trial_idx], t_or_r_align_list[trial_idx], trialType_list[trial_idx],
                        amdepth_list[trial_idx], trialID_list[trial_idx], trialOnset_list[trial_idx], respLatency_list[trial_idx],
-                       reminder_list[trial_idx], baseline_spoutOffset_hz_list[trial_idx], response_spoutOffset_hz_list[trial_idx],
+                       spoutReturnLatency_list[trial_idx], troughLatency_list[trial_idx], pelletLatency_list[trial_idx], reminder_list[trial_idx], baseline_spoutOffset_hz_list[trial_idx], response_spoutOffset_hz_list[trial_idx],
                        baseline_spoutOnset_hz_list[trial_idx], response_spoutOnset_hz_list[trial_idx],
                        *sig_matrix[trial_idx, :]]
             writer.writerow(csv_row)

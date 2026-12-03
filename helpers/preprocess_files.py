@@ -48,7 +48,8 @@ def load_session_files(memory_path, settings_dict):
         Contents of the matched ``*_trialInfo.csv`` file.
     spout_key_times : pandas.DataFrame or None
         Contents of the matched ``*_spoutTimestamps.csv`` file for
-        aversive/extinction sessions; ``None`` for passive/1IFC sessions
+        aversive/extinction sessions (for AppetitiveAM sessions, the matched
+        ``*_platformTimestamps.csv`` instead, or ``None`` if absent); ``None`` for passive/1IFC sessions
         (which have no spout file) or if resolution failed.
     trial_types : list of str or None
         Trial-type labels expected for this session's paradigm (e.g.
@@ -71,6 +72,7 @@ def load_session_files(memory_path, settings_dict):
     is_known_paradigm = (
         '1ifc' in split_timestamps_name.lower() or '1ifc' in settings_dict['EXPERIMENT_TYPE'].lower() or
         'aversive' in split_timestamps_name.lower() or
+        'appetitive' in split_timestamps_name.lower() or 'appetitive' in settings_dict['EXPERIMENT_TYPE'].lower() or
         'passive' in split_timestamps_name.lower() or
         'extinction' in split_timestamps_name.lower()
     )
@@ -108,6 +110,17 @@ def load_session_files(memory_path, settings_dict):
             trial_types = ['Passive-Post']
         else:
             trial_types = ['Passive']
+    elif 'appetitive' in key_file_name.lower():
+        # Platform occupancy bouts (Platform_onset/Platform_offset), returned in the spout_key_times slot.
+        # Used for the quiet-on-platform baseline of Abort/Reject trials; None if the file is missing.
+        key_path_platform = glob(keys_path + sep + subject_id + '*' +
+                                 cur_date + '*' + cur_timestamp + "*platformTimestamps.csv")
+        if len(key_path_platform) == 0:
+            print("Platform timestamps not found for " + recording_id, flush=True)
+            spout_key_times = None
+        else:
+            spout_key_times = read_csv(key_path_platform[0])
+        trial_types = ['Hit', 'Miss', 'Reject', 'False alarm', 'Abort', 'Abort_AM']
     elif '1ifc' in key_file_name.lower():
         spout_key_times = None
         trial_types = ['Hit', 'Miss', 'Reject', 'False alarm']
@@ -178,10 +191,15 @@ def preprocess_files(memory_path, settings_dict):
 
     json_filenames = glob(json_dir + sep + '*json')
     cur_sessionData_name = json_dir + sep + subj_date + '_sessionData.json'
+    cur_sessionData = None
     if cur_sessionData_name in json_filenames:
-        with open(cur_sessionData_name, 'r') as json_file:
-            cur_sessionData = json.load(json_file)
-    else:
+        try:
+            with open(cur_sessionData_name, 'r') as json_file:
+                cur_sessionData = json.load(json_file)
+        except json.JSONDecodeError as e:
+            print('WARNING: ' + cur_sessionData_name + ' is empty or corrupt (' + str(e) +
+                  '); starting a fresh sessionData. Previously stored results in that file are lost.')
+    if cur_sessionData is None:
         cur_sessionData = {
             'Subject': subj_date.rsplit('_', 1)[0],
             'Date': subj_date.rsplit('_', 1)[1],
