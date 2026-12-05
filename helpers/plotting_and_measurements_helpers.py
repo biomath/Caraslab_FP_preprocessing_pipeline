@@ -183,7 +183,8 @@ def plot_FP_trial_zscore_summary(trial_type_dict, align_to_response, subj_date,
 
         labels = [h.get_label() for h in legend_handles]
 
-        fig.legend(handles=legend_handles, labels=labels, frameon=False, numpoints=1, bbox_to_anchor=[0.95, 0.95])
+        if legend_handles:  # Matplotlib raises on an empty legend
+            fig.legend(handles=legend_handles, labels=labels, frameon=False, numpoints=1, bbox_to_anchor=[0.95, 0.95])
 
         fig.tight_layout()
 
@@ -358,8 +359,9 @@ def plot_FP_trial_zscore_byAMdepth(trial_type_dict, align_to_response, subj_date
 
             labels = [h.get_label() for h in legend_handles]
 
-            fig.legend(handles=legend_handles, labels=labels, frameon=False, numpoints=1,
-                       bbox_to_anchor=[0.95, 0.95])
+            if legend_handles:  # Matplotlib raises on an empty legend
+                fig.legend(handles=legend_handles, labels=labels, frameon=False, numpoints=1,
+                           bbox_to_anchor=[0.95, 0.95])
 
             # Plot title
             if all(['Hit' in temp_ttype for temp_ttype in tgroup]):
