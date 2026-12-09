@@ -557,7 +557,8 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                              signal_start, signal_end,
                              auc_start, auc_end,
                              min_length, ams_to_analyze, _precision_decimals,
-                             output_path, output_sessionData_json):
+                             output_path, output_sessionData_json,
+                             normalization=None, normalization_divisor=None):
     """Measure per-trial AUC/peak values, write them (+ raw traces) into the session JSON, and export a trial-by-trial CSV.
 
     For each trial type, stacks per-trial dF/F and z-score signals into
@@ -605,6 +606,15 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
     output_sessionData_json : bool
         If True, write the updated ``cur_sessionData`` back to disk for each
         trial type processed.
+    normalization : str, optional
+        The ``TRIAL_NORMALIZATION`` that produced the ``'zscore'`` traces.
+    normalization_divisor : float, optional
+        The session divisor of ``'baseline_nullZ'`` (None for the other
+        normalizations). Saved, with ``normalization``, under
+        ``...['Alignment'][t_or_r_align]['Normalization']`` in the JSON and as
+        the ``Normalization`` / ``Normalization_divisor`` columns of the CSV, so
+        the dF/F traces can be re-normalized later with the same divisor:
+        ``(Calcium_dff - mean of any baseline window) / Normalization_divisor``.
 
     Returns
     -------
@@ -622,6 +632,11 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
     """
     file_tag, _ = _alignment_names(t_or_r_align != 'trial_aligned', t_or_r_align)
     file_name = subj_date + '_' + file_tag + '_trialByTrial'
+
+    divisor_out = None if normalization_divisor is None else float(f'{normalization_divisor:.6g}')
+    if output_sessionData_json:
+        cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Normalization'] = {
+            'method': normalization, 'divisor': divisor_out}
 
     output_dict = dict()
     for trial_type in trial_type_dict.keys():
@@ -747,6 +762,15 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
             write_json(cur_sessionData, output_path + sep + 'JSON files',
                        cur_sessionData['Subject'] + '_' + cur_sessionData['Date'] + '_sessionData.json')
 
+    if output_sessionData_json:
+        # Drop the trial types that preprocessing set up but that got no trials in this alignment
+        # (e.g. Abort in trial_aligned: aborts have no trial onset to align to).
+        alignment_types = cur_sessionData['AnalysisID'][analysis_id]['Alignment'][t_or_r_align]['Trial type']
+        for trial_type in [k for k, v in alignment_types.items() if not v]:
+            del alignment_types[trial_type]
+        write_json(cur_sessionData, output_path + sep + 'JSON files',
+                   cur_sessionData['Subject'] + '_' + cur_sessionData['Date'] + '_sessionData.json')
+
     # Write csv with area under curves
     with open(sep.join([output_plots_path, file_name + '.csv']), 'w', newline='') as file:
         writer = csv.writer(file, delimiter=',')
@@ -771,7 +795,9 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                         ['Baseline_area_under_curve_dff'] +
                         ['Area_under_curve_zscore'] +
                         ['Peak_value_zscore'] +
-                        ['Baseline_area_under_curve_zscore'])
+                        ['Baseline_area_under_curve_zscore'] +
+                        ['Normalization'] +
+                        ['Normalization_divisor'])
 
         for trial_type in output_dict.keys():
             for trial_idx in range(len(output_dict[trial_type][0])):
@@ -818,7 +844,9 @@ def measure_signals_and_save(trial_type_dict, cur_sessionData, analysis_id, t_or
                                 [baseline_auc_dff] +
                                 [response_auc_zscore] +
                                 [response_peak_zscore] +
-                                [baseline_auc_zscore]
+                                [baseline_auc_zscore] +
+                                [normalization] +
+                                [divisor_out]
                                 )
 
 # ──────────────────────────────────────────────────────────────────────────────

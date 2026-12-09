@@ -39,9 +39,11 @@ NO_RESPONSE_TRIAL_TYPES = {'Miss (no shock)', 'Miss', 'Reject'}
 # AppetitiveAM catch-trial outcomes (no sound is played; trial onset is where it would have been)
 CATCH_TRIAL_TYPES = {'Reject', 'False alarm'}
 
-# AppetitiveAM outcomes where the animal leaves/stays on the platform without a sound-driven baseline:
-# their baseline comes from the quiet period on the platform just before Platform_offset
-PLATFORM_BASELINE_TRIAL_TYPES = {'Abort', 'Reject', 'False alarm'}
+# AppetitiveAM outcomes with no trial onset (aborts leave the platform before the sound): their baseline is the
+# quiet period on the platform just before Platform_offset. Every other outcome, catch trials (Reject, False alarm)
+# included, uses BASELINE_START_END relative to trial onset (for catch trials, when the sound would have played),
+# so the baseline is the same window whatever the alignment.
+PLATFORM_BASELINE_TRIAL_TYPES = {'Abort'}
 
 # AppetitiveAM: key-file column holding the absolute timestamp each alignment mode is anchored to.
 # (trial_aligned is the trial onset itself, i.e. Sound_onset, copied into Trial_onset by run_zscore_extraction.)
@@ -169,7 +171,7 @@ def __get_trialID_dff_signal(processed_signal, key_times_df, trial_type,
         platform occupancy bout in the session (AppetitiveAM
         ``*_platformTimestamps.csv``). Only used if ``use_platform_baseline``.
     use_platform_baseline : bool, optional
-        If True (AppetitiveAM Abort/Reject trials), the baseline is the window
+        If True (AppetitiveAM Abort trials), the baseline is the window
         of duration ``baseline_end - baseline_start`` ending at the trial's
         ``Platform_offset``, taken from the platform bout that ends at that
         offset. Trials with no such bout, or a bout shorter than the baseline
@@ -417,12 +419,65 @@ def __get_trialID_dff_signal(processed_signal, key_times_df, trial_type,
 
 
 
-def __get_trialID_zscore(trial_type_dict):
-    """Z-score each trial's dF/F signal against its own baseline window.
+TRIAL_NORMALIZATIONS = ('baseline_nullZ', 'baseline_subtract', 'baseline_zscore', 'none')
 
-    For every trial type and every trial within it, computes
-    ``(dff_signal - baseline_mean) / baseline_std`` using
-    ``ddof=1`` for the baseline standard deviation.
+# Trial types whose pre-sound windows (pre catch-sound for Reject) set the session divisor of
+# TRIAL_NORMALIZATION='baseline_nullZ'. 'Hit (all)' is left out: its trials are already in the shock/no-shock types.
+NULLZ_REFERENCE_TRIAL_TYPES = {'Hit', 'Miss', 'Reject',
+                               'Hit (shock)', 'Hit (no shock)', 'Miss (shock)', 'Miss (no shock)'}
+NULLZ_MIN_WINDOWS = 10  # warn when the divisor rests on fewer pre-sound windows than this
+
+
+def _presound_baseline_windows(processed_signal, key_times, sig_column, baseline_start_end):
+    """The signal in ``baseline_start_end`` (s) around each trial's onset (sound, or would-be sound).
+
+    Always relative to trial onset, whatever the alignment, so the same windows are found for every
+    alignment of a session. Returns a list of 1-D arrays, one per trial with samples in its window.
+    """
+    onset_col = next((c for c in key_times.columns if c.lower() == 'trial_onset'), None)
+    if onset_col is None:
+        return []
+    t = processed_signal['Time'].to_numpy()
+    x = processed_signal[sig_column].to_numpy()
+    windows = []
+    for onset in key_times[onset_col].to_numpy(dtype=float):
+        if np.isnan(onset):
+            continue
+        in_window = (t >= onset + baseline_start_end[0]) & (t < onset + baseline_start_end[1])
+        if in_window.any():
+            windows.append(x[in_window])
+    return windows
+
+
+def _baseline_nullz_divisor(reference_windows, trial_type_dict, label):
+    """Root mean square around 0 of the pooled pre-sound baseline windows of a session.
+
+    Falls back on the baseline windows of all extracted trials, with a warning, when the session has
+    no reference trials (passive sessions, extinction spout-off analysis).
+    """
+    windows = reference_windows
+    if len(windows) == 0:
+        windows = [w for d in trial_type_dict.values() for w in d['dff_baseline'] if len(w)]
+        print(f'{label}: no Hit/Miss/Reject pre-sound baselines; baseline_nullZ divisor taken from the '
+              f'baseline windows of all {len(windows)} extracted trials instead.\n', end='', flush=True)
+    elif len(windows) < NULLZ_MIN_WINDOWS:
+        print(f'{label}: baseline_nullZ divisor rests on only {len(windows)} pre-sound baseline windows.\n',
+              end='', flush=True)
+    samples = np.concatenate(windows) if windows else np.array([])
+    samples = samples[np.isfinite(samples)]
+    if samples.size == 0:
+        raise ValueError(f'{label}: no baseline samples to compute the baseline_nullZ divisor from')
+    divisor = float(np.sqrt(np.mean(samples ** 2)))
+    print(f'{label}: baseline_nullZ divisor {divisor:.4g} (RMS of {len(windows)} baseline windows, '
+          f'{samples.size} samples)\n', end='', flush=True)
+    return divisor
+
+
+def __get_trialID_zscore(trial_type_dict, method='baseline_subtract', nullz_divisor=None):
+    """Normalize each trial's dF/F signal to its own baseline window.
+
+    The result is stored under ``'zscore'`` whatever the method, so that
+    plotting and measurement code is unchanged.
 
     Parameters
     ----------
@@ -430,12 +485,28 @@ def __get_trialID_zscore(trial_type_dict):
         Mapping of trial-type name to a dict with (at least) ``'dff_signal'``
         (list of 1-D arrays) and ``'dff_baseline'`` (list of 1-D arrays),
         as produced by :func:`run_zscore_extraction`.
+    method : str, optional
+        ``'baseline_nullZ'`` (``TRIAL_NORMALIZATION`` default):
+        ``(signal - baseline mean) / nullz_divisor``,
+        where ``nullz_divisor`` is one number per session: the root mean
+        square around 0 of the pooled pre-sound baseline windows of its Hit,
+        Miss and Reject trials (see :func:`_baseline_nullz_divisor`).
+        ``'baseline_subtract'`` (default here): ``signal - baseline mean``, as
+        GuPPy's PSTH baseline correction; the signal keeps the units of the
+        preprocessing output (null-Z for the default dF/F).
+        ``'baseline_zscore'``: ``(signal - baseline mean) / baseline SD``
+        (``ddof=1``); with short baselines the SD is a noisy, often small
+        divisor that magnifies noise. ``'none'``: the signal as it is, as
+        Keevers & Jean-Richard-dit-Bressel (2025) recommend after a robust
+        405 fit.
+    nullz_divisor : float, optional
+        Required with ``method='baseline_nullZ'``.
 
     Returns
     -------
     dict
         Deep copy of ``trial_type_dict`` with a ``'zscore'`` key added to
-        each trial type's dict, containing the list of per-trial z-scored
+        each trial type's dict, containing the list of per-trial normalized
         signals.
 
     Notes
@@ -444,6 +515,10 @@ def __get_trialID_zscore(trial_type_dict):
     deviation of ``NaN``, which silently propagates into that trial's
     z-score without a warning.
     """
+    if method not in TRIAL_NORMALIZATIONS:
+        raise ValueError(f'TRIAL_NORMALIZATION must be one of {TRIAL_NORMALIZATIONS}, not {method!r}')
+    if method == 'baseline_nullZ' and not nullz_divisor:
+        raise ValueError('baseline_nullZ needs the session divisor (nullz_divisor)')
     ret_dict = deepcopy(trial_type_dict)
     for trial_type_key in trial_type_dict.keys():
         allTrial_dff_signal = trial_type_dict[trial_type_key]['dff_signal']
@@ -452,12 +527,16 @@ def __get_trialID_zscore(trial_type_dict):
         dff_zscore_list = list()
         for trial_idx, trial_signal in enumerate(allTrial_dff_signal):
             trial_baseline = allTrial_dff_baseline[trial_idx]
+            trial_signal = np.asarray(trial_signal, dtype=float)
 
-            # z-score it
-            baseline_mean = np.nanmean(trial_baseline)
-            baseline_std = np.nanstd(trial_baseline, ddof=1)
-
-            dff_zscore = (trial_signal - baseline_mean) / baseline_std
+            if method == 'baseline_nullZ':
+                dff_zscore = (trial_signal - np.nanmean(trial_baseline)) / nullz_divisor
+            elif method == 'baseline_zscore':
+                dff_zscore = (trial_signal - np.nanmean(trial_baseline)) / np.nanstd(trial_baseline, ddof=1)
+            elif method == 'baseline_subtract':
+                dff_zscore = trial_signal - np.nanmean(trial_baseline)
+            else:
+                dff_zscore = trial_signal.copy()
             dff_zscore_list.append(dff_zscore)
 
         ret_dict[trial_type_key].update({'zscore': dff_zscore_list})
@@ -468,8 +547,8 @@ def __get_trialID_zscore(trial_type_dict):
 def run_zscore_extraction(input_list):
     """Extract, z-score, and (per the switchboard) plot/measure trial-aligned photometry signals for a session batch.
 
-    For each recording path: preprocesses/loads its key files, determines
-    the behavioral paradigm (1IFC vs. AversiveAM), loads and optionally
+    For each recording: preprocesses/loads its key files, takes the
+    behavioral paradigm from its metadata, loads and optionally
     downsamples the continuous dF/F signal, then for every relevant trial
     type calls :func:`__get_trialID_dff_signal` to slice per-trial windows.
     After all recordings are processed, trial signals are truncated to a
@@ -481,13 +560,13 @@ def run_zscore_extraction(input_list):
 
     Parameters
     ----------
-    input_list : tuple of (list of str, dict)
+    input_list : tuple of (list of dict, dict)
         Packed positional argument (single-argument convention for
-        ``multiprocessing.Pool.map`` compatibility): ``(session_date_paths,
+        ``multiprocessing.Pool.map`` compatibility): ``(session_date_recordings,
         SETTINGS_DICT)``.
 
-        session_date_paths : list of str
-            Recording paths for one (subject, date) unit of work.
+        session_date_recordings : list of dict
+            Recordings (see :mod:`helpers.recordings`) of one (subject, date) unit of work.
         SETTINGS_DICT : dict
             Pipeline settings. Reads (among others) ``'SIGNAL_START_END'``,
             ``'BASELINE_START_END'``, ``'AUC_START_END'``, ``'SUBTRACT_405'``,
@@ -508,9 +587,9 @@ def run_zscore_extraction(input_list):
     Raises
     ------
     UserWarning
-        If ``session_date_paths`` is empty.
+        If ``session_date_recordings`` is empty.
     """
-    (session_date_paths, settings_dict) = input_list
+    (session_date_recordings, settings_dict) = input_list
 
     # Load globals
     signal_start_end = settings_dict['SIGNAL_START_END']
@@ -535,7 +614,7 @@ def run_zscore_extraction(input_list):
     use_nonAM_baseline = settings_dict['USE_NONAM_BASELINE']
 
     # For data compactness when saving csvs and json files
-    _precision_decimals = 3
+    _precision_decimals = 4
 
     # Plot colors and some parameters
     passivePre_color = 'black'
@@ -571,29 +650,29 @@ def run_zscore_extraction(input_list):
     subj_date = ''
     t0 = tic()
 
-    if len(session_date_paths) == 0:
+    trial_normalization = settings_dict.get('TRIAL_NORMALIZATION', 'baseline_nullZ')
+    if trial_normalization not in TRIAL_NORMALIZATIONS:
+        raise ValueError(f'TRIAL_NORMALIZATION must be one of {TRIAL_NORMALIZATIONS}, not {trial_normalization!r}')
+    nullz_reference_windows = []  # pre-sound baselines of Hit/Miss/Reject trials, pooled over the session's recordings
+
+    if len(session_date_recordings) == 0:
         raise UserWarning('No key files were found. Please check your paths.')
 
-    for recording_path in session_date_paths:
-        subj_date, info_key_times, platform_key_times, trial_types, cur_sessionData = \
-            preprocess_files(recording_path, settings_dict)
-
-        if info_key_times is None:  # If preprocessing can't find files, skip
+    for recording in session_date_recordings:
+        recording_path = recording['files']['dff']
+        session_files = preprocess_files(recording, settings_dict)
+        if session_files[1] is None:  # If preprocessing can't find files, skip
             print((recording_path + ': No info file was found\n'), end='', flush=True)
             continue
+        # Unpacked only now, so that a skipped recording does not set subj_date and cur_sessionData,
+        # used after the loop, to None
+        subj_date, info_key_times, platform_key_times, trial_types, cur_sessionData = session_files
 
         # Reset this here, because passive files will change this to 0
         response_latency_filter = settings_dict['RESPONSE_LATENCY_FILTER']
 
-        # Determine experiment type
-        if '1ifc' in recording_path.lower() or '1ifc' in settings_dict['EXPERIMENT_TYPE'].lower():
-            paradigm_type = '1IFC'
-        elif ('aversive' in recording_path.lower() or 'passive' in recording_path.lower()
-              or 'aversiveam' in settings_dict['EXPERIMENT_TYPE'].lower()):
-            paradigm_type = 'AversiveAM'
-        elif 'appetitive' in recording_path.lower() or 'appetitive' in settings_dict['EXPERIMENT_TYPE'].lower():
-            paradigm_type = 'AppetitiveAM'
-        else:
+        paradigm_type = recording['paradigm']  # '1IFC', 'AversiveAM' or 'AppetitiveAM'
+        if paradigm_type is None:
             print('Behavioral experiment type not recognized... ', end='', flush=True)
             continue
 
@@ -748,6 +827,13 @@ def run_zscore_extraction(input_list):
                 print('Experiment type not recognized. Exiting.', flush=True)
                 return
 
+            # Pre-sound windows for the baseline_nullZ divisor: the same whatever the alignment, so collected
+            # before alignment checks can empty cur_key_times, and before __get_trialID_dff_signal
+            # lowercases its columns
+            if trial_normalization == 'baseline_nullZ' and trial_type in NULLZ_REFERENCE_TRIAL_TYPES:
+                nullz_reference_windows.extend(_presound_baseline_windows(
+                    processed_signal, cur_key_times, 'Ch465_dff' if subtract_405 else 'Ch465_mV', baseline_start_end))
+
             # Event-column alignments (e.g. pellet_aligned) apply to any paradigm with that trialInfo column
             if cur_trial_align_to_response and t_or_r_align in EVENT_ALIGN_COLS:
                 cur_align_event_col = EVENT_ALIGN_COLS[t_or_r_align]
@@ -819,7 +905,10 @@ def run_zscore_extraction(input_list):
     toc(t0)
 
     # Extract Z-score
-    trial_type_dict = __get_trialID_zscore(trial_type_dict)
+    nullz_divisor = None
+    if trial_normalization == 'baseline_nullZ':
+        nullz_divisor = _baseline_nullz_divisor(nullz_reference_windows, trial_type_dict, subj_date)
+    trial_type_dict = __get_trialID_zscore(trial_type_dict, trial_normalization, nullz_divisor)
 
     # Select specific AMs
     ams_to_analyze = None  # or None for all
@@ -858,7 +947,8 @@ def run_zscore_extraction(input_list):
                                  signal_start_end[0], signal_start_end[1],
                                  auc_start_end[0], auc_start_end[1],
                                  min_length, ams_to_analyze, _precision_decimals,
-                                 output_path, output_sessionData_json)
+                                 output_path, output_sessionData_json,
+                                 normalization=trial_normalization, normalization_divisor=nullz_divisor)
         toc(t0)
 
 
@@ -881,8 +971,8 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
 
     Parameters
     ----------
-    input_list : tuple of (list of str, dict)
-        Packed positional argument: ``(session_date_paths, SETTINGS_DICT)``.
+    input_list : tuple of (list of dict, dict)
+        Packed positional argument: ``(session_date_recordings, SETTINGS_DICT)``.
         See :func:`run_zscore_extraction` for the shared settings keys; this
         function additionally requires ``info_key_times`` to contain a
         ``'PumpRate'`` column and a corresponding ``spoutTimestamps.csv`` to
@@ -896,7 +986,7 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
     Raises
     ------
     UserWarning
-        If ``session_date_paths`` is empty.
+        If ``session_date_recordings`` is empty.
 
     Notes
     -----
@@ -912,7 +1002,7 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
     also passes one fewer positional argument than that function requires.
     These have not been fixed.
     """
-    (session_date_paths, SETTINGS_DICT) = input_list
+    (session_date_recordings, SETTINGS_DICT) = input_list
 
     # Load globals
     signal_start_end = SETTINGS_DICT['SIGNAL_START_END']
@@ -930,7 +1020,7 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
     downsample_fs = SETTINGS_DICT['DOWNSAMPLE_RATE']
 
     # For data compactness when saving csvs and json files
-    _precision_decimals = 3
+    _precision_decimals = 4
 
     # Plot colors and some parameters
     cur_color = 'black'
@@ -941,17 +1031,19 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
     print('Loading and z-scoring signals... ', end='', flush=True)
     t0 = tic()
 
-    if len(session_date_paths) == 0:
+    if len(session_date_recordings) == 0:
         raise UserWarning('No key files were found. Please check your paths.')
 
-    for recording_path in session_date_paths:
-        subj_date, info_key_times, spout_key_times, trial_types, cur_sessionData = preprocess_files(recording_path, SETTINGS_DICT)
-        if info_key_times is None or spout_key_times is None:  # If preprocessing can't find files, skip
+    for recording in session_date_recordings:
+        recording_path = recording['files']['dff']
+        session_files = preprocess_files(recording, SETTINGS_DICT)
+        if session_files[1] is None or session_files[2] is None:  # If preprocessing can't find files, skip
             continue
+        # Unpacked only now, so that a skipped recording does not set subj_date and cur_sessionData,
+        # used after the loop, to None
+        subj_date, info_key_times, spout_key_times, trial_types, cur_sessionData = session_files
 
-        # Determine experiment type
-        if not ('Aversive' in recording_path or 'Passive' in recording_path
-              or 'AversiveAM' in SETTINGS_DICT['EXPERIMENT_TYPE']):
+        if recording['paradigm'] != 'AversiveAM':
             print('This function is only relevant for Aversive AM task. Aborting...', end='', flush=True)
             return
 
@@ -1110,7 +1202,11 @@ def run_zscore_extraction_pumpTriggered_spoutOff(input_list):
     toc(t0)
 
     # Extract Z-score
-    trial_type_dict = __get_trialID_zscore(trial_type_dict)
+    trial_normalization = SETTINGS_DICT.get('TRIAL_NORMALIZATION', 'baseline_nullZ')
+    nullz_divisor = None
+    if trial_normalization == 'baseline_nullZ':  # no sound trials here: the divisor comes from these trials' baselines
+        nullz_divisor = _baseline_nullz_divisor([], trial_type_dict, subj_date)
+    trial_type_dict = __get_trialID_zscore(trial_type_dict, trial_normalization, nullz_divisor)
 
     ###### PLOTTING AND MEASUREMENTS START HERE ######
     # DRAFT CODE: see the module-level draft-code note above run_zscore_extraction_pumpTriggered_spoutOff.

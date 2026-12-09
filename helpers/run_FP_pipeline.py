@@ -1,23 +1,24 @@
 """Thin per-unit-of-work dispatcher that gates z-score extraction based on the pipeline switchboard."""
-from platform import system
 from os import remove, makedirs
 from os.path import sep
-from re import split
 from copy import deepcopy
 from glob import glob
 from datetime import datetime
 from multiprocessing import Pool
 
 from helpers.extract_FP_trial_zscores import run_zscore_extraction, run_zscore_extraction_pumpTriggered_spoutOff
+from helpers.recordings import find_recordings, from_paths
 from helpers.stopwatch import tic, toc
 from helpers.write_json import write_json
-from helpers.date_utils import find_date_in_tag
 
-# Tweak the regex file separator for cross-platform compatibility
-if system() == 'Windows':
-    REGEX_SEP = sep * 2
-else:
-    REGEX_SEP = sep
+
+def _select(recordings, chosen, keep):
+    """Recordings whose dF/F path contains (``keep``) or does not contain any of ``chosen`` (str or list)."""
+    if isinstance(chosen, str):
+        chosen = [chosen]
+    elif not isinstance(chosen, list):
+        raise UserWarning('No signal files were found. Please check your inclusion/exclusion lists.')
+    return [r for r in recordings if any(c in r['files']['dff'] for c in chosen) == keep]
 
 
 def run_pipeline(input_list):
@@ -36,12 +37,12 @@ def run_pipeline(input_list):
 
     Parameters
     ----------
-    input_list : tuple of (list of str, dict, str)
-        Packed positional argument: ``(session_date_paths, SETTINGS_DICT,
+    input_list : tuple of (list of dict, dict, str)
+        Packed positional argument: ``(session_date_recordings, SETTINGS_DICT,
         run_type)``.
 
-        session_date_paths : list of str
-            Recording paths for this (subject, date) unit.
+        session_date_recordings : list of dict
+            Recordings (see :mod:`helpers.recordings`) of this (subject, date) unit.
         SETTINGS_DICT : dict
             Pipeline settings; must include ``'PIPELINE_SWITCHBOARD'`` (dict
             of boolean flags gating which stages run).
@@ -71,7 +72,7 @@ def run_pipeline(input_list):
     pipeline_switchboard = settings_dict['PIPELINE_SWITCHBOARD']
     settings_dict['TRIAL_OR_RESPONSE_ALIGNED'] = run_type  # Just so I don't need to update it in all functions
 
-    input_list = (input_list[0], settings_dict)
+    input_list = (from_paths(input_list[0], settings_dict), settings_dict)  # dF/F paths also accepted
 
     if pipeline_switchboard['extract_trial_zscores'] or pipeline_switchboard['plot_AMDepth_zscores']:
         run_zscore_extraction(input_list)
@@ -86,14 +87,16 @@ def run_pipeline(input_list):
 def run_full_pipeline(settings_dict):
     """Discover recordings, group them into per-day units, and dispatch :func:`run_pipeline` over all of them.
 
-    This is the notebook-level driver: for every alignment mode in
-    ``settings_dict['TRIAL_OR_RESPONSE_ALIGNED']``, it locates the recording
-    signal files, sets up the output directories, logs a timestamped snapshot
-    of ``settings_dict``, filters sessions per ``SESSIONS_TO_RUN``/
-    ``SESSIONS_TO_EXCLUDE``, groups same-day recordings together (if
-    ``CONCAT_SAME_DAY``) using :func:`~helpers.date_utils.find_date_in_tag`,
-    and finally calls :func:`run_pipeline` for each unit — either directly
-    (``DEBUG_RUN``) or in parallel via ``multiprocessing.Pool.map``.
+    This is the notebook-level driver: it finds the recordings with
+    :func:`~helpers.recordings.find_recordings` (from their metadata files),
+    then for every alignment mode in
+    ``settings_dict['TRIAL_OR_RESPONSE_ALIGNED']``, sets up the output
+    directories, logs a timestamped snapshot of ``settings_dict``, filters
+    recordings per ``SESSIONS_TO_RUN``/``SESSIONS_TO_EXCLUDE`` (parts of the
+    dF/F file path), groups recordings with the same subject and date
+    together (if ``CONCAT_SAME_DAY``), and finally calls :func:`run_pipeline`
+    for each unit — either directly (``DEBUG_RUN``) or in parallel via
+    ``multiprocessing.Pool.map``.
 
     Parameters
     ----------
@@ -101,7 +104,7 @@ def run_full_pipeline(settings_dict):
         Pipeline settings dict (typically the notebook's ``SETTINGS_DICT``).
         Mutated in place: ``'OUTPUT_PLOTS_PATH'`` is (re)set on it for each
         alignment mode. Must include ``'TRIAL_OR_RESPONSE_ALIGNED'`` (str or
-        list), ``'SIGNALS_PATH'``, ``'OUTPUT_PATH'``, ``'ANALYSIS_ID'``,
+        list), ``'KEYS_PATH'``, ``'SIGNALS_PATH'``, ``'EXPERIMENT_TYPE'``, ``'OUTPUT_PATH'``, ``'ANALYSIS_ID'``,
         ``'SESSIONS_TO_RUN'``, ``'SESSIONS_TO_EXCLUDE'``, ``'CONCAT_SAME_DAY'``,
         ``'DEBUG_RUN'``, and ``'NUMBER_OF_CORES'``.
 
@@ -128,11 +131,18 @@ def run_full_pipeline(settings_dict):
             'TRIAL_OR_RESPONSE_ALIGNED must be a string or a list'
         trial_or_response_aligned = settings_dict['TRIAL_OR_RESPONSE_ALIGNED']
 
+    all_recordings = []
+    for recording in find_recordings(settings_dict):
+        if 'dff' not in recording['files']:
+            print(recording['id'] + ': no dF/F trace; skipped', flush=True)
+        elif recording['date'] is None:
+            print(recording['id'] + ': ' + recording.get('problem', 'no date') + '; skipped', flush=True)
+        else:
+            all_recordings.append(recording)
+
     for run_type in trial_or_response_aligned:
         # Start master timer
         t0 = tic()
-
-        signals_path = glob(settings_dict['SIGNALS_PATH'] + sep + '*dff.csv')
 
         # Create output path
         settings_dict['OUTPUT_PLOTS_PATH'] = settings_dict['OUTPUT_PATH'] + sep + 'Aligned signals - ' + \
@@ -150,55 +160,28 @@ def run_full_pipeline(settings_dict):
         process_tempfiles = glob(settings_dict['OUTPUT_PATH'] + sep + '*_tempfile_*.csv')
         [remove(f) for f in process_tempfiles]
 
+        recordings = all_recordings
         if settings_dict['SESSIONS_TO_RUN'] is not None:
-            if isinstance(settings_dict['SESSIONS_TO_RUN'], str):
-                signals_path = [path for path in signals_path if settings_dict['SESSIONS_TO_RUN'] in path]
-            elif isinstance(settings_dict['SESSIONS_TO_RUN'], list):
-                signals_path = [path for path in signals_path if
-                                any([chosen for chosen in settings_dict['SESSIONS_TO_RUN'] if chosen in path])]
-            else:
-                raise UserWarning('No signal files were found. Please check your inclusion/exclusion lists.')
-
+            recordings = _select(recordings, settings_dict['SESSIONS_TO_RUN'], keep=True)
         if settings_dict['SESSIONS_TO_EXCLUDE'] is not None:
-            if isinstance(settings_dict['SESSIONS_TO_EXCLUDE'], str):
-                signals_path = [path for path in signals_path if settings_dict['SESSIONS_TO_RUN'] not in path]
-            elif isinstance(settings_dict['SESSIONS_TO_EXCLUDE'], list):
-                signals_path = [path for path in signals_path if
-                                not any([chosen for chosen in settings_dict['SESSIONS_TO_EXCLUDE'] if chosen in path])]
-            else:
-                raise UserWarning('No signal files were found. Please check your inclusion/exclusion lists.')
+            recordings = _select(recordings, settings_dict['SESSIONS_TO_EXCLUDE'], keep=False)
 
-        if len(signals_path) == 0:
+        if len(recordings) == 0:
             raise UserWarning('No signal files were found. Please check your paths.')
 
-        # Identify sessions from the same subject in a day if desired. Otherwise run one session at a time
+        # Group the recordings of a subject on one day if desired. Otherwise run one recording at a time
         # Generate a list of inputs to be passed to each worker
         input_lists = list()
-        run_list = list()
-        if settings_dict['CONCAT_SAME_DAY']:
-            # Identify sessions from the same subject in a day
-            subj_session_list = [split('_*_', split(REGEX_SEP, path)[-1])[0:2] for path in signals_path]
-            date_list = [find_date_in_tag(subj_session[1]) for subj_session in subj_session_list]
-            run_list = [(subj_session[0], cur_date) for subj_session, cur_date in zip(subj_session_list, date_list)]
-        else:
-            run_list = signals_path
-
-        print(f'>>> START {run_type}: signals={len(run_list) if "signals_path" in dir() else "NA"}')
-
         cur_date_paths_list = list()
-        for dummy_idx, unique_runID in enumerate(run_list):
-            if settings_dict['CONCAT_SAME_DAY']:
-                (unique_subj, unique_date) = unique_runID
-                subj_paths = [path for path in signals_path if unique_subj in path]
-                cur_date_paths = [path for path in subj_paths if unique_date in path]
-            else:
-                cur_date_paths = (unique_runID,)
+        if settings_dict['CONCAT_SAME_DAY']:
+            days = dict()  # in order of first recording
+            for recording in recordings:
+                days.setdefault((recording['subject'], recording['date']), []).append(recording)
+            cur_date_paths_list = list(days.values())
+        else:
+            cur_date_paths_list = [[recording] for recording in recordings]
 
-            # Avoid duplicated runs
-            if cur_date_paths in cur_date_paths_list:
-                continue
-            else:
-                cur_date_paths_list.append(cur_date_paths)
+        print(f'>>> START {run_type}: signals={len(recordings)}')
 
         for cur_date_paths in cur_date_paths_list:
             if settings_dict['DEBUG_RUN']:

@@ -1,150 +1,95 @@
-"""Locates key files for a recording and creates/updates the per-session sessionData JSON scaffold."""
-from re import split
+"""Loads the key files of a recording and creates/updates the per-session sessionData JSON scaffold."""
 from glob import glob
-
-from platform import system
-from os.path import sep
-
-from helpers.write_json import write_json
-from helpers.date_utils import find_date_in_tag, find_timestamp_in_tag
-
-# Tweak the regex file separator for cross-platform compatibility
-if system() == 'Windows':
-    REGEX_SEP = sep * 2
-else:
-    REGEX_SEP = sep
+from os.path import basename, sep
 import json
 
 from pandas import read_csv
 
+from helpers.write_json import write_json
+from helpers.recordings import PASSIVE_TRIAL_TYPES, trial_types as get_trial_types
 
-def load_session_files(memory_path, settings_dict):
-    """Locate and load the trialInfo/spoutTimestamps key files for one recording.
 
-    Parses the subject ID out of ``memory_path``'s filename, and the date/
-    timestamp via :func:`~helpers.date_utils.find_date_in_tag` /
-    :func:`~helpers.date_utils.find_timestamp_in_tag` (position-independent,
-    based on the standalone 6-digit YYMMDD/HHMMSS tokens), then reads the
-    matching ``*_trialInfo.csv`` (and, for aversive/extinction sessions,
-    ``*_spoutTimestamps.csv``) from ``settings_dict['KEYS_PATH']``. Has no
-    dependency on alignment or analysis JSON bookkeeping.
+def load_session_files(recording, settings_dict):
+    """Load the trial table and spout (or platform) timestamps of one recording.
+
+    The files are those listed in the recording's metadata (see
+    :mod:`helpers.recordings`). Has no dependency on alignment or analysis
+    JSON bookkeeping.
 
     Parameters
     ----------
-    memory_path : str
-        Path to the recording's signal file; only its filename is used to
-        derive the subject ID, date, and timestamp.
+    recording : dict
+        One recording from :func:`helpers.recordings.find_recordings`.
     settings_dict : dict
-        Pipeline settings dict. Must contain ``'KEYS_PATH'`` (directory to
-        search for key files) and ``'EXPERIMENT_TYPE'`` (used as a fallback
-        keyword when the filename itself doesn't disambiguate the layout).
+        Pipeline settings dict (not used; kept for the callers' signature).
 
     Returns
     -------
     subj_date : str or None
-        ``'{subject_id}_{date}'`` identifier, or ``None`` if the experiment
-        type/key file could not be resolved from the filename.
+        ``'{subject}_{date}'`` identifier, or ``None`` if the recording
+        cannot be analyzed.
     info_key_times : pandas.DataFrame or None
-        Contents of the matched ``*_trialInfo.csv`` file.
+        Contents of its ``*_trialInfo.csv`` file.
     spout_key_times : pandas.DataFrame or None
-        Contents of the matched ``*_spoutTimestamps.csv`` file for
-        aversive/extinction sessions (for AppetitiveAM sessions, the matched
-        ``*_platformTimestamps.csv`` instead, or ``None`` if absent); ``None`` for passive/1IFC sessions
-        (which have no spout file) or if resolution failed.
+        Its ``*_spoutTimestamps.csv`` for aversive/extinction sessions (for
+        AppetitiveAM sessions, its ``*_platformTimestamps.csv`` instead, or
+        ``None`` if absent); ``None`` for passive/1IFC sessions.
     trial_types : list of str or None
-        Trial-type labels expected for this session's paradigm (e.g.
-        ``['Hit (all)', 'Hit (shock)', ...]`` for aversive/extinction).
-    key_file_name : str or None
-        Filename (no directory) of the matched ``*_trialInfo.csv``.
+        Trial-type labels of this session (see
+        :func:`helpers.recordings.trial_types`).
+    session_id : str or None
+        Name of its ``*_trialInfo.csv`` without the extension.
 
     Notes
     -----
     Returns the 5-tuple ``(None, None, None, None, None)`` whenever the
-    experiment type can't be determined from the filename, or no matching
-    trialInfo file is found on disk — callers must check for this sentinel.
+    recording's session type is not analyzed or it has no trial table, with
+    a printed message; callers must check for this sentinel.
     """
-    keys_path = settings_dict['KEYS_PATH']
-
-    split_memory_path = split(REGEX_SEP, memory_path)
-    recording_id = split_memory_path[-1][:-4]  # strip the fixed-length ".csv" extension (4 chars)
-
-    split_timestamps_name = split("_*_", recording_id)[1]
-    is_known_paradigm = (
-        '1ifc' in split_timestamps_name.lower() or '1ifc' in settings_dict['EXPERIMENT_TYPE'].lower() or
-        'aversive' in split_timestamps_name.lower() or
-        'appetitive' in split_timestamps_name.lower() or 'appetitive' in settings_dict['EXPERIMENT_TYPE'].lower() or
-        'passive' in split_timestamps_name.lower() or
-        'extinction' in split_timestamps_name.lower()
-    )
-    if not is_known_paradigm:
-        print('Experiment type not found in file name', flush=True)
+    files = recording['files']
+    if recording.get('problem'):
+        print(recording['id'] + ': ' + recording['problem'], flush=True)
+        return None, None, None, None, None
+    trial_types = get_trial_types(recording)
+    if trial_types is None:
+        print(f'{recording["id"]}: session type {recording["session_type"]!r} of paradigm '
+              f'{recording["paradigm"]!r} is not analyzed', flush=True)
+        return None, None, None, None, None
+    if 'trial_info' not in files:
+        print('Key not found for ' + recording['id'], flush=True)
         return None, None, None, None, None
 
-    # Locate the date/timestamp by content (a standalone 6-digit token) rather than by a
-    # fixed position, since the number of words preceding them varies across paradigms.
-    cur_date = find_date_in_tag(split_timestamps_name)
-    cur_timestamp = find_timestamp_in_tag(split_timestamps_name)
+    info_key_times = read_csv(files['trial_info'])
+    session_id = basename(files['trial_info'])[:-4]
 
-    subject_id = split("_*_", recording_id)[0]
-    subj_date = subject_id + '_' + cur_date
+    spout_key_times = None
+    if recording['session_type'] not in PASSIVE_TRIAL_TYPES:
+        if 'spout_timestamps' in files:
+            spout_key_times = read_csv(files['spout_timestamps'])
+        elif 'platform_timestamps' in files:
+            # Platform occupancy bouts (Platform_onset/Platform_offset), returned in the spout_key_times slot.
+            # Used for the quiet-on-platform baseline of Abort trials.
+            spout_key_times = read_csv(files['platform_timestamps'])
+        elif recording['paradigm'] == 'AppetitiveAM':
+            print('Platform timestamps not found for ' + recording['id'], flush=True)
 
-    key_path_info = glob(keys_path + sep + subject_id + '*' +
-                         cur_date + '*' + cur_timestamp + "*_trialInfo.csv")
-    if len(key_path_info) == 0:
-        print("Key not found for " + recording_id, flush=True)
-        return None, None, None, None, None
-
-    info_key_times = read_csv(key_path_info[0])
-    key_file_name = split(REGEX_SEP, key_path_info[0])[-1]
-
-    if 'aversive' in key_file_name.lower() or 'extinction' in key_file_name.lower():
-        key_path_spout = glob(keys_path + sep + subject_id + '*' +
-                              cur_date + '*' + cur_timestamp + "*spoutTimestamps.csv")
-        spout_key_times = read_csv(key_path_spout[0])
-        trial_types = ['Hit (all)', 'Hit (shock)', 'Hit (no shock)', 'Miss (shock)', 'Miss (no shock)', 'False alarm']
-    elif 'passive' in key_file_name.lower():
-        spout_key_times = None
-        if 'pre' in key_file_name.lower():
-            trial_types = ['Passive-Pre']
-        elif 'post' in key_file_name.lower():
-            trial_types = ['Passive-Post']
-        else:
-            trial_types = ['Passive']
-    elif 'appetitive' in key_file_name.lower():
-        # Platform occupancy bouts (Platform_onset/Platform_offset), returned in the spout_key_times slot.
-        # Used for the quiet-on-platform baseline of Abort/Reject trials; None if the file is missing.
-        key_path_platform = glob(keys_path + sep + subject_id + '*' +
-                                 cur_date + '*' + cur_timestamp + "*platformTimestamps.csv")
-        if len(key_path_platform) == 0:
-            print("Platform timestamps not found for " + recording_id, flush=True)
-            spout_key_times = None
-        else:
-            spout_key_times = read_csv(key_path_platform[0])
-        trial_types = ['Hit', 'Miss', 'Reject', 'False alarm', 'Abort', 'Abort_AM']
-    elif '1ifc' in key_file_name.lower():
-        spout_key_times = None
-        trial_types = ['Hit', 'Miss', 'Reject', 'False alarm']
-    else:
-        print('Experiment type not found in key file name', flush=True)
-        return None, None, None, None, None
-
-    return subj_date, info_key_times, spout_key_times, trial_types, key_file_name
+    return recording['subject'] + '_' + recording['date'], info_key_times, spout_key_times, trial_types, session_id
 
 
-def preprocess_files(memory_path, settings_dict):
+def preprocess_files(recording, settings_dict):
     """Load a recording's key files and create/update its sessionData JSON scaffold.
 
-    Calls :func:`load_session_files` to locate/parse the recording's key
-    files, then loads the existing ``{subj_date}_sessionData.json`` (or
+    Calls :func:`load_session_files` to load the recording's key files,
+    then loads the existing ``{subj_date}_sessionData.json`` (or
     initializes a new one) and records this analysis ID, session, alignment,
     and trial-type entries into it. Optionally writes the updated JSON back
     to disk depending on the pipeline switchboard.
 
     Parameters
     ----------
-    memory_path : str
-        Path to the recording's signal file; forwarded to
-        :func:`load_session_files`.
+    recording : dict
+        One recording from :func:`helpers.recordings.find_recordings`;
+        forwarded to :func:`load_session_files`.
     settings_dict : dict
         Pipeline settings dict. In addition to the keys required by
         :func:`load_session_files`, must contain ``'JSON_PATH'`` (directory
@@ -179,8 +124,8 @@ def preprocess_files(memory_path, settings_dict):
     to :func:`~helpers.plotting_and_measurements_helpers.measure_signals_and_save`
     are left untouched rather than reset to ``{}``.
     """
-    subj_date, info_key_times, spout_key_times, trial_types, key_file_name = \
-        load_session_files(memory_path, settings_dict)
+    subj_date, info_key_times, spout_key_times, trial_types, session_id = \
+        load_session_files(recording, settings_dict)
 
     if subj_date is None:
         return None, None, None, None, None
@@ -209,7 +154,6 @@ def preprocess_files(memory_path, settings_dict):
     if analysis_id not in cur_sessionData['AnalysisID']:
         cur_sessionData['AnalysisID'].update({analysis_id: {'Sessions': [], 'Alignment': {}}})
 
-    session_id = key_file_name[:-4]
     if session_id not in cur_sessionData['AnalysisID'][analysis_id]['Sessions']:
         cur_sessionData['AnalysisID'][analysis_id]['Sessions'].append(session_id)
 

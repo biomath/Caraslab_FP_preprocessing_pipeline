@@ -21,8 +21,6 @@ windows (see :func:`get_trial_frames`), but it is only a target grid: each
 grid point is filled with the *actual* nearest frame, and how far off that
 frame landed is reported alongside it.
 """
-import platform
-from re import split
 from os.path import sep
 from glob import glob
 from copy import deepcopy
@@ -31,13 +29,7 @@ import numpy as np
 from pandas import DataFrame, read_csv
 
 from helpers.preprocess_files import load_session_files
-from helpers.date_utils import find_date_in_tag, find_timestamp_in_tag
-
-# Tweak the regex file separator for cross-platform compatibility
-if platform.system() == 'Windows':
-    REGEX_SEP = sep * 2
-else:
-    REGEX_SEP = sep
+from helpers.recordings import from_paths
 
 # Column holding each frame's acquisition time in the camera timestamp file
 CAM_ONSET_COLUMN = 'Cam_frame_onset'
@@ -367,18 +359,18 @@ def get_trial_frames(info_key_times, cam_key_times, window_start_end, cam_fps=No
     return trial_frames
 
 
-def load_camera_timestamps(recording_path, settings_dict):
-    """Locate and load the camera timestamp file for one recording.
+def load_camera_timestamps(recording, settings_dict):
+    """Load the camera timestamp file of one recording.
 
-    Globs ``settings_dict['CAMERA_TIMESTAMPS_PATH']`` (defaulting to
-    ``'KEYS_PATH'``) for ``<subject>*<date>*<timestamp>*<suffix>``, using the
-    same subject/date/timestamp convention as
-    :func:`~helpers.preprocess_files.load_session_files`.
+    That is the ``camera_timestamps`` file of its metadata. Recordings
+    without one (no metadata file, or ``'CAMERA_TIMESTAMPS_PATH'`` or
+    ``'CAMERA_TIMESTAMPS_SUFFIX'`` set) are looked up by name instead:
+    ``<subject>*<date>*<time><suffix>`` in ``'CAMERA_TIMESTAMPS_PATH'``.
 
     Parameters
     ----------
-    recording_path : str
-        Path to the recording's signal file; only its filename is used.
+    recording : dict
+        One recording (see :mod:`helpers.recordings`).
     settings_dict : dict
         Pipeline settings; uses ``'CAMERA_TIMESTAMPS_PATH'`` (optional,
         defaults to ``'KEYS_PATH'``) and ``'CAMERA_TIMESTAMPS_SUFFIX'``
@@ -387,21 +379,21 @@ def load_camera_timestamps(recording_path, settings_dict):
     Returns
     -------
     pandas.DataFrame or None
-        Contents of the matched camera timestamp file, or ``None`` if no
-        file matched (a message is printed in that case).
+        Contents of the camera timestamp file, or ``None`` if there is none
+        (a message is printed in that case).
     """
+    by_name = 'CAMERA_TIMESTAMPS_PATH' in settings_dict or 'CAMERA_TIMESTAMPS_SUFFIX' in settings_dict
+    if 'camera_timestamps' in recording['files'] and not by_name:
+        return read_csv(recording['files']['camera_timestamps'])
+
     cam_path = settings_dict.get('CAMERA_TIMESTAMPS_PATH', settings_dict['KEYS_PATH'])
     cam_suffix = settings_dict.get('CAMERA_TIMESTAMPS_SUFFIX', '*camTimestamps.csv')
-
-    recording_id = split(REGEX_SEP, recording_path)[-1][:-4]  # strip the fixed-length ".csv"
-    subject_id = split('_*_', recording_id)[0]
-    session_tag = split('_*_', recording_id)[1]
-
-    cam_file_paths = glob(cam_path + sep + subject_id + '*' + find_date_in_tag(session_tag) + '*' +
-                          find_timestamp_in_tag(session_tag) + cam_suffix)
+    time = recording.get('time') or recording['block'][-6:]  # metadata files: block names end with HHMMSS
+    cam_file_paths = glob(cam_path + sep + recording['subject'] + '*' + str(recording['date']) + '*' + time +
+                          cam_suffix)
 
     if len(cam_file_paths) == 0:
-        print('Camera timestamp file not found for ' + recording_id, flush=True)
+        print('Camera timestamp file not found for ' + recording['id'], flush=True)
         return None
 
     return read_csv(cam_file_paths[0])
@@ -416,17 +408,17 @@ def add_camera_frames_to_trialInfo(input_list):
     so it can be used directly with ``multiprocessing.Pool.map``. For each
     recording it loads the session's key files and camera timestamp file,
     runs :func:`match_camera_frames_to_trials`, prints a dropped-frame
-    summary for the session, and writes the augmented table back to
-    ``SETTINGS_DICT['KEYS_PATH']``.
+    summary for the session, and writes the augmented table back over its
+    ``trialInfo.csv``.
 
     Parameters
     ----------
-    input_list : tuple of (list of str, dict)
-        Packed positional argument ``(session_date_paths, SETTINGS_DICT)``.
+    input_list : tuple of (list, dict)
+        Packed positional argument ``(recordings, SETTINGS_DICT)``.
 
-        session_date_paths : list of str
-            Recording key-file paths (as accepted by
-            :func:`~helpers.preprocess_files.load_session_files`).
+        recordings : list of dict or list of str
+            Recordings from :func:`helpers.recordings.find_recordings`, or
+            their key file paths (see :func:`helpers.recordings.from_paths`).
         SETTINGS_DICT : dict
             Pipeline settings; must include ``'KEYS_PATH'``,
             ``'EXPERIMENT_TYPE'`` and ``'TRIAL_OR_RESPONSE_ALIGNED'`` (str or
@@ -446,7 +438,7 @@ def add_camera_frames_to_trialInfo(input_list):
         the frame columns appended. Sessions whose key files or camera
         timestamps can't be resolved are skipped with a printed message.
     """
-    (session_date_paths, SETTINGS_DICT) = input_list
+    (recordings, SETTINGS_DICT) = input_list
 
     run_settings = deepcopy(SETTINGS_DICT)
 
@@ -459,19 +451,17 @@ def add_camera_frames_to_trialInfo(input_list):
 
     first_frame_index = run_settings.get('CAMERA_FIRST_FRAME_INDEX', 0)
 
-    save_dir = run_settings['KEYS_PATH']
-
-    for recording_path in session_date_paths:
-        subj_date, info_key_times, _, _, _ = load_session_files(recording_path, run_settings)
+    for recording in from_paths(recordings, run_settings):
+        subj_date, info_key_times, _, _, _ = load_session_files(recording, run_settings)
 
         if info_key_times is None:
-            print('Something weird with: ' + recording_path + '. Could not gather trial info \n\n')
+            print('Something weird with: ' + recording['id'] + '. Could not gather trial info \n\n')
             continue
 
-        cam_key_times = load_camera_timestamps(recording_path, run_settings)
+        cam_key_times = load_camera_timestamps(recording, run_settings)
 
         if cam_key_times is None:
-            print('Something weird with: ' + recording_path + '. Could not gather camera frame times\n\n')
+            print('Something weird with: ' + recording['id'] + '. Could not gather camera frame times\n\n')
             continue
 
         frame_onsets = get_frame_onsets(cam_key_times)
@@ -492,4 +482,4 @@ def add_camera_frames_to_trialInfo(input_list):
               f'{len(matched_key_times) - n_unmatched}/{len(matched_key_times)} trial onsets matched to a frame '
               f'within {max_frame_error:.3f} s', flush=True)
 
-        matched_key_times.to_csv(save_dir + sep + split(REGEX_SEP, recording_path)[-1], index=False)
+        matched_key_times.to_csv(recording['files']['trial_info'], index=False)

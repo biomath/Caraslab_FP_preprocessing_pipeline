@@ -1,16 +1,8 @@
 """Recomputes AM-detection task response latencies from spout-offset timestamps and rewrites trialInfo.csv in place."""
 import numpy as np
-from re import split
-from os.path import sep
 from copy import deepcopy
-import platform
 from helpers.preprocess_files import load_session_files
-
-# Tweak the regex file separator for cross-platform compatibility
-if platform.system() == 'Windows':
-    REGEX_SEP = sep * 2
-else:
-    REGEX_SEP = sep
+from helpers.recordings import PASSIVE_TRIAL_TYPES, from_paths, has_aversive_trials
 
 # Raw spout on/off timestamps are saved independently of the (narrower) windows used for latency,
 # from trial onset out to this many seconds after it
@@ -49,8 +41,9 @@ def recalculate_ePsych_responseLatency(input_list):
 
     Older RPvds circuits did not correctly compute response latency online,
     so this derives it after the fact from spout on/off timestamps and
-    overwrites ``RespLatency`` in each session's ``trialInfo.csv``. Passive
-    sessions (identified by ``'passive'`` in the file path) are skipped.
+    overwrites ``RespLatency`` in each session's ``trialInfo.csv``. Only
+    aversive AM behavioral sessions (extinction included) are changed;
+    passive and other sessions are skipped.
     Latency for Hit/false-alarm trials is the time from trial onset to the
     last spout-offset event during the trial window; for Miss trials it
     falls back to spout-offset events during the shock window
@@ -67,23 +60,23 @@ def recalculate_ePsych_responseLatency(input_list):
 
     Parameters
     ----------
-    input_list : tuple of (list of str, dict)
-        A single positional argument packing ``(session_date_paths,
+    input_list : tuple of (list, dict)
+        A single positional argument packing ``(recordings,
         SETTINGS_DICT)`` — this tuple-argument convention (rather than
         separate keyword arguments) exists so the function can be used
         directly as the worker in ``multiprocessing.Pool.map``, which only
         passes one positional argument per call.
 
-        session_date_paths : list of str
-            Recording key-file paths (as accepted by
-            :func:`helpers.preprocess_files.load_session_files`) to process.
+        recordings : list of dict or list of str
+            Recordings from :func:`helpers.recordings.find_recordings`, or
+            their ``trialInfo.csv`` paths (as notebooks passed before metadata
+            files; see :func:`helpers.recordings.from_paths`).
         SETTINGS_DICT : dict
             Pipeline settings; must include ``'TRIAL_OR_RESPONSE_ALIGNED'``
             (str or list — if a list, only its first element is used),
-            ``'SHOCK_START_END'``, and ``'KEYS_PATH'`` (used as both the
-            source and, by default, the output directory for the rewritten
-            ``trialInfo.csv`` files). Optionally
-            ``'SPOUTRETURN_LATENCY_MAX_LAG'`` (float, seconds; default 5.0).
+            ``'SHOCK_START_END'``, ``'KEYS_PATH'`` and ``'EXPERIMENT_TYPE'``.
+            Optionally ``'SPOUTRETURN_LATENCY_MAX_LAG'`` (float, seconds;
+            default 5.0).
 
     Returns
     -------
@@ -92,7 +85,7 @@ def recalculate_ePsych_responseLatency(input_list):
         ``trialInfo.csv`` in place with a recalculated ``RespLatency`` column.
     """
 
-    (session_date_paths, SETTINGS_DICT) = input_list
+    (recordings, SETTINGS_DICT) = input_list
 
     run_settings = deepcopy(SETTINGS_DICT)
 
@@ -108,22 +101,26 @@ def recalculate_ePsych_responseLatency(input_list):
     shock_start_end = run_settings['SHOCK_START_END']
     spoutreturn_max_lag = run_settings.get('SPOUTRETURN_LATENCY_MAX_LAG', 5.0)
 
-    output_path = run_settings['KEYS_PATH']
-    save_dir = output_path
+    for recording in from_paths(recordings, run_settings):
+        recording_path = recording['files'].get('trial_info', recording['id'])
 
-    # Uncomment below if you don't want to overwrite the original files
-    # save_dir = output_path + sep + 'new_respLatencies'
-    # makedirs(save_dir, exist_ok=True)
-
-    for recording_path in session_date_paths:
         # Automatically skip passive files here for obvious reasons :)
-        if 'passive' in recording_path.lower():
+        if recording['session_type'] in PASSIVE_TRIAL_TYPES:
             continue
 
-        subj_date, info_key_times, spout_key_times, _, _ = load_session_files(recording_path, run_settings)
+        # Recordings without a trial table have nothing to recalculate (the pipeline reports them)
+        if 'trial_info' not in recording['files']:
+            continue
+
+        subj_date, info_key_times, spout_key_times, _, _ = load_session_files(recording, run_settings)
 
         if info_key_times is None:
             print('Something weird with: ' + recording_path + '. Could not gather trial info \n\n')
+            continue
+
+        # Only AversiveAM sessions (extinction included) have spout timestamps to recalculate from;
+        # for AppetitiveAM, load_session_files returns platform timestamps in their place
+        if not has_aversive_trials(recording):
             continue
 
         if spout_key_times is None:
@@ -196,5 +193,5 @@ def recalculate_ePsych_responseLatency(input_list):
         info_key_times['SpoutOffset_times'] = spout_offset_times_list
         info_key_times['SpoutOnset_times'] = spout_onset_times_list
 
-        # Save new file
-        info_key_times.to_csv(save_dir + sep + split(REGEX_SEP, recording_path)[-1], index=False)
+        # Save new file (overwrites the original)
+        info_key_times.to_csv(recording['files']['trial_info'], index=False)
